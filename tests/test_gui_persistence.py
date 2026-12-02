@@ -46,8 +46,47 @@ class GuiPersistenceTests(unittest.TestCase):
             "notify_urls": ["gotify://example.invalid/token"],
             "notify_on_task_complete": False,
             "auto_claim_rewards": True,
+            "auto_shutdown": True,
+            "auto_shutdown_delay_seconds": 120,
             "verbose": True,
         }
+
+    def test_legacy_config_defaults_auto_shutdown_to_disabled(self) -> None:
+        payload = self._config_payload()
+        payload.pop("auto_shutdown")
+        payload.pop("auto_shutdown_delay_seconds")
+
+        values = values_from_config_data(payload)
+
+        self.assertFalse(values.auto_shutdown)
+        self.assertEqual(values.auto_shutdown_delay_text, "60")
+
+    def test_invalid_shutdown_delay_is_normalized(self) -> None:
+        cases = ((None, "60"), (-5, "0"), ("abc", "60"), (999999, "86400"))
+
+        for raw, expected in cases:
+            payload = self._config_payload()
+            payload["auto_shutdown_delay_seconds"] = raw
+            self.assertEqual(
+                values_from_config_data(payload).auto_shutdown_delay_text,
+                expected,
+            )
+
+    def test_stop_cancels_scheduled_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            window = MinerGUI(gui_state=self._state_for(temp_dir))
+            window._shutdown_scheduled = True
+            try:
+                with patch(
+                    "bilibili_drops_miner.gui_parts.main_window.cancel_shutdown",
+                    return_value=True,
+                ) as cancel:
+                    window.stop()
+
+                cancel.assert_called_once_with()
+                self.assertFalse(window._shutdown_scheduled)
+            finally:
+                window.close()
 
     def test_legacy_config_defaults_auto_claim_to_disabled(self) -> None:
         payload = self._config_payload()
@@ -125,6 +164,8 @@ class GuiPersistenceTests(unittest.TestCase):
                 )
                 self.assertTrue(window.disable_task_notify_check.isChecked())
                 self.assertTrue(window.auto_claim_rewards_check.isChecked())
+                self.assertTrue(window.auto_shutdown_check.isChecked())
+                self.assertEqual(window.auto_shutdown_delay_edit.text(), "120")
                 self.assertTrue(window.verbose_check.isChecked())
             finally:
                 window.close()
@@ -184,6 +225,8 @@ class GuiPersistenceTests(unittest.TestCase):
             window = MinerGUI(gui_state=state)
             window.cookie_edit.setText("SESSDATA=test; bili_jct=test")
             window.auto_claim_rewards_check.setChecked(True)
+            window.auto_shutdown_check.setChecked(True)
+            window.auto_shutdown_delay_edit.setText("90")
             try:
                 with patch.object(
                     QFileDialog,
@@ -196,6 +239,8 @@ class GuiPersistenceTests(unittest.TestCase):
                 payload = json.loads(config_path.read_text(encoding="utf-8"))
                 self.assertEqual(payload["cookie"], "SESSDATA=test; bili_jct=test")
                 self.assertTrue(payload["auto_claim_rewards"])
+                self.assertTrue(payload["auto_shutdown"])
+                self.assertEqual(payload["auto_shutdown_delay_seconds"], 90)
             finally:
                 window.close()
 

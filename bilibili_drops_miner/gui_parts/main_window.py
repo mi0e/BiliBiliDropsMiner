@@ -37,6 +37,10 @@ from bilibili_drops_miner.gui_parts.main_layout import (
     build_main_window_layout,
 )
 from bilibili_drops_miner.gui_parts.qr_login_dialog import QrLoginDialog
+from bilibili_drops_miner.gui_parts.system_power import (
+    cancel_shutdown,
+    schedule_shutdown,
+)
 from bilibili_drops_miner.gui_parts.task_controller import TaskController
 from bilibili_drops_miner.gui_parts.update_checker import (
     check_latest_release,
@@ -95,6 +99,10 @@ class MinerGUI(QMainWindow):
         self._task_progress_pending: bool = False
         self._task_refresh_trigger_pending: bool = False
         self._qr_login_dialog: QrLoginDialog | None = None
+        self._shutdown_message_box: QMessageBox | None = None
+        # 后台线程只读这个快照，避免跨线程调用 QCheckBox.isChecked()。
+        self._auto_shutdown_enabled = False
+        self._shutdown_scheduled = False
         self._account_status = AccountStatus("empty", "")
         self._running_account_uid: int | None = None
         self._account_auto_stop_requested = False
@@ -134,6 +142,8 @@ class MinerGUI(QMainWindow):
             complete_task_refresh=self._complete_task_refresh,
             post_ui_task=self._post_ui_task,
             get_auto_claim_enabled=lambda: self.auto_claim_rewards_check.isChecked(),
+            get_auto_shutdown_enabled=lambda: self._auto_shutdown_enabled,
+            notify_all_tasks_complete=self._on_all_tasks_complete,
         )
         self._install_logging()
         self._restore_window_geometry()
@@ -203,6 +213,9 @@ class MinerGUI(QMainWindow):
         self.start_btn = widgets.start_btn
         self.stop_btn = widgets.stop_btn
         self.auto_claim_rewards_check = widgets.auto_claim_rewards_check
+        self.auto_shutdown_check = widgets.auto_shutdown_check
+        self.auto_shutdown_delay_edit = widgets.auto_shutdown_delay_edit
+        self.auto_shutdown_check.toggled.connect(self._on_auto_shutdown_toggled)
         self.account_status_label = widgets.account_status_label
         self._log_expanded = False
 
@@ -399,6 +412,7 @@ class MinerGUI(QMainWindow):
         self._stop_incomplete_notified = False
         self._login_invalid_reported = False
         self.task_controller.reset_live_watch_time()
+        self.task_controller.reset_all_tasks_complete()
         self._set_live_watch_time_text("本次预估观看时长: 0秒")
         self._start_progress_animation()
         self._config_sync_timer.start()
@@ -408,6 +422,8 @@ class MinerGUI(QMainWindow):
 
     def stop(self) -> None:
         logger = logging.getLogger(__name__)
+        # 停止挂机时一并取消已排程的关机，避免用户失去取消入口。
+        self._cancel_scheduled_shutdown()
         self._stop_progress_animation()
         self._task_refresh_timer.stop()
         self._live_watch_time_timer.stop()
@@ -539,6 +555,70 @@ class MinerGUI(QMainWindow):
     def claim_rewards(self, *args, **kwargs) -> None:
         # QPushButton.clicked may pass a bool (checked) — ignore positional args.
         self.task_controller.claim_rewards()
+
+    # ---------- auto shutdown ----------
+
+    def _auto_shutdown_delay(self) -> int:
+        try:
+            value = int(self.auto_shutdown_delay_edit.text().strip() or "60")
+        except ValueError:
+            value = 60
+        return max(0, value)
+
+    def _on_auto_shutdown_toggled(self, checked: bool) -> None:
+        self._auto_shutdown_enabled = bool(checked)
+
+    def _on_all_tasks_complete(self) -> None:
+        if not self._ui_alive:
+            return
+        delay = self._auto_shutdown_delay()
+        logger = logging.getLogger(__name__)
+        if not schedule_shutdown(delay):
+            logger.warning("自动关机命令执行失败（延迟 %s 秒）", delay)
+            # 允许后续任务刷新重新判定并重试关机命令。
+            self.task_controller.reset_all_tasks_complete()
+            self._show_warning(
+                "自动关机失败",
+                "未能调用系统关机命令，请检查系统权限或当前系统是否受支持。",
+            )
+            return
+        self._shutdown_scheduled = True
+        logger.info("所有所选任务已完成，%s 秒后自动关机", delay)
+        if delay > 0:
+            self._show_shutdown_countdown(delay)
+
+    def _show_shutdown_countdown(self, delay: int) -> None:
+        if self._shutdown_message_box is not None:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("任务已完成")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"所有所选任务已完成，将在 {delay} 秒后自动关机。")
+        box.setInformativeText("如需继续使用电脑，请点击“取消关机”。")
+        cancel_btn = box.addButton("取消关机", QMessageBox.DestructiveRole)
+        box.addButton("知道了", QMessageBox.AcceptRole)
+        box.setDefaultButton(cancel_btn)
+        box.buttonClicked.connect(
+            lambda button: self._cancel_scheduled_shutdown()
+            if button is cancel_btn
+            else None
+        )
+        box.finished.connect(lambda _result=0: self._clear_shutdown_dialog())
+        self._shutdown_message_box = box
+        # QDialog.open() 会强制窗口模态，show() 才能保持非模态、允许操作主窗口。
+        box.show()
+
+    def _clear_shutdown_dialog(self) -> None:
+        self._shutdown_message_box = None
+
+    def _cancel_scheduled_shutdown(self) -> None:
+        if not self._shutdown_scheduled:
+            return
+        if cancel_shutdown():
+            logging.getLogger(__name__).info("已取消自动关机")
+        else:
+            logging.getLogger(__name__).warning("取消自动关机失败")
+        self._shutdown_scheduled = False
 
     def _apply_auto_room_id(self, room_id: int) -> None:
         self.rooms_edit.setText(str(room_id))
@@ -753,6 +833,10 @@ class MinerGUI(QMainWindow):
             dialog.cancel_session()
             dialog.close()
             self._qr_login_dialog = None
+        shutdown_box = self._shutdown_message_box
+        if shutdown_box is not None:
+            shutdown_box.close()
+            self._shutdown_message_box = None
         self.account_status_controller.close()
         self.browser_actions.close()
         self._ui_alive = False
@@ -776,6 +860,8 @@ class MinerGUI(QMainWindow):
         self.notify_urls_edit.setText(values.notify_urls_text)
         self.disable_task_notify_check.setChecked(not values.notify_on_task_complete)
         self.auto_claim_rewards_check.setChecked(values.auto_claim_rewards)
+        self.auto_shutdown_check.setChecked(values.auto_shutdown)
+        self.auto_shutdown_delay_edit.setText(values.auto_shutdown_delay_text)
         self.verbose_check.setChecked(values.verbose)
 
     def _load_config_path(
@@ -845,6 +931,8 @@ class MinerGUI(QMainWindow):
                     config,
                     verbose=self.verbose_check.isChecked(),
                     auto_claim_rewards=self.auto_claim_rewards_check.isChecked(),
+                    auto_shutdown=self.auto_shutdown_check.isChecked(),
+                    auto_shutdown_delay_seconds=self._auto_shutdown_delay(),
                 ),
             )
             self._gui_state.set_last_config_path(path)
