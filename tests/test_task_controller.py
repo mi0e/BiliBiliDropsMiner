@@ -25,6 +25,8 @@ class _Recorder:
         self.watch_time_texts: list[str] = []
         self.completions: list[tuple[str, bool]] = []
         self.auto_claim_enabled = False
+        self.auto_shutdown_enabled = False
+        self.shutdown_triggers: list[None] = []
 
     def build_controller(self) -> TaskController:
         return TaskController(
@@ -37,6 +39,8 @@ class _Recorder:
             complete_task_refresh=self._complete_task_refresh,
             post_ui_task=self._post_ui_task,
             get_auto_claim_enabled=lambda: self.auto_claim_enabled,
+            get_auto_shutdown_enabled=lambda: self.auto_shutdown_enabled,
+            notify_all_tasks_complete=lambda: self.shutdown_triggers.append(None),
         )
 
     def _complete_task_refresh(self, result_text: str, rerun: bool) -> None:
@@ -130,6 +134,48 @@ class _CompletedFakeClient(_FakeClient):
                 code=0 if success else -1,
             )
         ]
+
+
+class _AllCompleteFakeClient(_FakeClient):
+    async def get_task_progress(self, task_ids: list[str]) -> list[TaskProgress]:
+        return [
+            TaskProgress(
+                task_id=task_ids[0],
+                task_name="观看直播60分钟",
+                status=1,
+                cur_value=60,
+                limit_value=60,
+            )
+        ]
+
+
+class _AllCompleteAutoClaimFakeClient(_AllCompleteFakeClient):
+    async def receive_all_mission_rewards(
+        self,
+        task_ids: list[str],
+    ) -> list[MissionRewardClaimResult]:
+        return [
+            MissionRewardClaimResult(
+                task_id=task_ids[0],
+                task_name="观看直播60分钟",
+                reward_name="奖励",
+                status=6,
+                message="领取成功",
+                success=True,
+                skipped=False,
+                code=0,
+            )
+        ]
+
+
+class _PartialProgressFakeClient(_AllCompleteFakeClient):
+    async def get_task_progress(self, task_ids: list[str]) -> list[TaskProgress]:
+        return await super().get_task_progress(task_ids[:1])
+
+
+class _FailingFakeClient(_FakeClient):
+    async def get_task_progress(self, task_ids: list[str]) -> list[TaskProgress]:
+        raise RuntimeError("network down")
 
 
 class TaskControllerTest(unittest.TestCase):
@@ -316,6 +362,200 @@ class TaskControllerTest(unittest.TestCase):
         self.assertEqual(claimed, {"claimed"})
         self.assertEqual(incomplete, {"pending"})
         self.assertIn("✔ 已领取", format_task_progress(progresses))
+
+    def test_all_tasks_complete_triggers_auto_shutdown_once(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _AllCompleteFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+            self.assertEqual(len(recorder.shutdown_triggers), 1)
+
+            controller.refresh(manual=False)
+            _FakeThread.instances[1].target()
+
+        self.assertEqual(len(recorder.shutdown_triggers), 1)
+
+    def test_incomplete_task_does_not_trigger_auto_shutdown(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _FakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+
+        self.assertEqual(recorder.shutdown_triggers, [])
+
+    def test_auto_shutdown_disabled_does_not_trigger(self) -> None:
+        recorder = _Recorder()
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _AllCompleteFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+
+        self.assertEqual(recorder.shutdown_triggers, [])
+
+    def test_failed_task_refresh_does_not_trigger_auto_shutdown(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _FailingFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+
+        self.assertEqual(recorder.shutdown_triggers, [])
+
+    def test_missing_selected_task_id_does_not_trigger_auto_shutdown(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        recorder.task_ids = ["task-a", "task-b"]
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _PartialProgressFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+
+        self.assertEqual(recorder.shutdown_triggers, [])
+
+    def test_auto_shutdown_waits_for_auto_claim(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        recorder.auto_claim_enabled = True
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _AllCompleteAutoClaimFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+
+            self.assertEqual(recorder.shutdown_triggers, [])
+            self.assertEqual(
+                [thread.name for thread in _FakeThread.instances],
+                ["gui-task-refresh", "gui-reward-claim"],
+            )
+
+            _FakeThread.instances[1].target()
+
+        self.assertEqual(len(recorder.shutdown_triggers), 1)
+
+    def test_reset_all_tasks_complete_allows_trigger_again(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _AllCompleteFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+            self.assertEqual(len(recorder.shutdown_triggers), 1)
+
+            controller.reset_all_tasks_complete()
+            controller.refresh(manual=False)
+            _FakeThread.instances[1].target()
+
+        self.assertEqual(len(recorder.shutdown_triggers), 2)
+
+
+    def test_failed_refresh_clears_task_complete_state(self) -> None:
+        recorder = _Recorder()
+        recorder.auto_shutdown_enabled = True
+        controller = recorder.build_controller()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _AllCompleteFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[0].target()
+            controller.reset_all_tasks_complete()
+
+        with (
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.threading.Thread",
+                _FakeThread,
+            ),
+            patch(
+                "bilibili_drops_miner.gui_parts.task_controller.BilibiliClient",
+                _FailingFakeClient,
+            ),
+        ):
+            controller.refresh(manual=False)
+            _FakeThread.instances[1].target()
+
+        self.assertFalse(controller._all_tasks_done)
+        self.assertEqual(len(recorder.shutdown_triggers), 1)
 
 
 if __name__ == "__main__":

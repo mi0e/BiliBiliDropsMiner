@@ -62,6 +62,8 @@ class MainWindowWidgets:
     log_toggle_btn: QPushButton
     claim_rewards_btn: QPushButton
     auto_claim_rewards_check: QCheckBox
+    auto_shutdown_check: QCheckBox
+    auto_shutdown_delay_edit: QLineEdit
     account_status_label: QLabel
     start_btn: QPushButton
     stop_btn: QPushButton
@@ -217,6 +219,19 @@ def build_main_window_layout(
         "检测到任务达到 100% 后自动领取；领取失败会在后续刷新时重试"
     )
     task_header.addWidget(auto_claim_rewards_check)
+    auto_shutdown_check = QCheckBox("完成后关机")
+    auto_shutdown_check.setToolTip(
+        "所有任务 ID 下的任务全部完成后自动关机；倒计时内可取消"
+    )
+    task_header.addWidget(auto_shutdown_check)
+    shutdown_delay_label = QLabel("延迟(s)")
+    shutdown_delay_label.setStyleSheet("color:#9aa0a6;")
+    task_header.addWidget(shutdown_delay_label)
+    auto_shutdown_delay_edit = _make_small_edit("60")
+    auto_shutdown_delay_edit.setValidator(
+        QIntValidator(0, 86400, auto_shutdown_delay_edit)
+    )
+    task_header.addWidget(auto_shutdown_delay_edit)
     claim_rewards_btn = _make_button("领取奖励", "blue", callbacks.claim_rewards)
     task_header.addWidget(claim_rewards_btn)
     task_header.addWidget(_make_button("手动刷新", "", callbacks.refresh_tasks))
@@ -289,6 +304,8 @@ def build_main_window_layout(
         log_toggle_btn=log_toggle_btn,
         claim_rewards_btn=claim_rewards_btn,
         auto_claim_rewards_check=auto_claim_rewards_check,
+        auto_shutdown_check=auto_shutdown_check,
+        auto_shutdown_delay_edit=auto_shutdown_delay_edit,
         account_status_label=account_status_label,
         start_btn=start_btn,
         stop_btn=stop_btn,

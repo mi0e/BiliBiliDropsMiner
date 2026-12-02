@@ -23,6 +23,8 @@ class GuiConfigValues:
     notify_on_task_complete: bool
     verbose: bool
     auto_claim_rewards: bool = False
+    auto_shutdown: bool = False
+    auto_shutdown_delay_text: str = "60"
 
 
 def load_config_data(path: str | Path) -> dict[str, Any]:
@@ -30,6 +32,14 @@ def load_config_data(path: str | Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("配置文件必须是 JSON 对象")
     return payload
+
+
+def _parse_shutdown_delay_text(value: Any, default: int = 60) -> str:
+    try:
+        delay = int(value)
+    except (TypeError, ValueError):
+        return str(default)
+    return str(min(86400, max(0, delay)))
 
 
 def values_from_config_data(data: dict[str, Any]) -> GuiConfigValues:
@@ -43,6 +53,10 @@ def values_from_config_data(data: dict[str, Any]) -> GuiConfigValues:
         notify_urls_text=",".join(str(x) for x in data.get("notify_urls", [])),
         notify_on_task_complete=bool(data.get("notify_on_task_complete", True)),
         auto_claim_rewards=bool(data.get("auto_claim_rewards", False)),
+        auto_shutdown=bool(data.get("auto_shutdown", False)),
+        auto_shutdown_delay_text=_parse_shutdown_delay_text(
+            data.get("auto_shutdown_delay_seconds", 60)
+        ),
         verbose=bool(data.get("verbose", False)),
     )
 
@@ -52,6 +66,8 @@ def build_config_payload(
     *,
     verbose: bool,
     auto_claim_rewards: bool,
+    auto_shutdown: bool = False,
+    auto_shutdown_delay_seconds: int = 60,
 ) -> dict[str, Any]:
     return {
         "cookie": config.cookie,
@@ -63,6 +79,8 @@ def build_config_payload(
         "notify_urls": config.notify_urls,
         "notify_on_task_complete": config.notify_on_task_complete,
         "auto_claim_rewards": auto_claim_rewards,
+        "auto_shutdown": auto_shutdown,
+        "auto_shutdown_delay_seconds": auto_shutdown_delay_seconds,
         "verbose": verbose,
     }
 

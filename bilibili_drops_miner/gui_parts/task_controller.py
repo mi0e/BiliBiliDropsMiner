@@ -61,6 +61,8 @@ class TaskController:
         complete_task_refresh: Callable[[str, bool], None],
         post_ui_task: Callable[..., None],
         get_auto_claim_enabled: Callable[[], bool] | None = None,
+        get_auto_shutdown_enabled: Callable[[], bool] | None = None,
+        notify_all_tasks_complete: Callable[[], None] | None = None,
     ) -> None:
         self._get_cookie = get_cookie
         self._get_room_ids = get_room_ids
@@ -71,6 +73,12 @@ class TaskController:
         self._complete_task_refresh = complete_task_refresh
         self._post_ui_task = post_ui_task
         self._get_auto_claim_enabled = get_auto_claim_enabled or (lambda: False)
+        self._get_auto_shutdown_enabled = get_auto_shutdown_enabled or (
+            lambda: False
+        )
+        self._notify_all_tasks_complete = notify_all_tasks_complete
+        self._all_tasks_done = False
+        self._all_tasks_notified = False
         self._task_refresh_lock = threading.Lock()
         self._task_refresh_inflight = False
         self._task_refresh_queued = False
@@ -102,6 +110,27 @@ class TaskController:
         self._auto_claim_context = context
         self._auto_claim_handled_ids.clear()
         self._auto_claim_pending_ids.clear()
+        self._all_tasks_done = False
+        self._all_tasks_notified = False
+
+    def reset_all_tasks_complete(self) -> None:
+        with self._reward_claim_lock:
+            self._all_tasks_done = False
+            self._all_tasks_notified = False
+
+    def _maybe_notify_all_tasks_complete(self) -> None:
+        if self._notify_all_tasks_complete is None:
+            return
+        if not self._get_auto_shutdown_enabled():
+            return
+        with self._reward_claim_lock:
+            if not self._all_tasks_done or self._all_tasks_notified:
+                return
+            if self._reward_claim_inflight or self._auto_claim_pending_ids:
+                return
+            self._all_tasks_notified = True
+        logging.getLogger(__name__).info("所选任务已全部完成，触发自动关机")
+        self._post_ui_task(self._notify_all_tasks_complete)
 
     def _release_auto_claim_pending(
         self,
@@ -233,6 +262,7 @@ class TaskController:
         def _do() -> None:
             result_text = ""
             auto_claim_task_ids: set[str] = set()
+            refresh_succeeded = False
             try:
 
                 async def _query():
@@ -247,8 +277,17 @@ class TaskController:
                 completed_ids, claimed_ids, incomplete_ids = (
                     classify_auto_claim_task_ids(progresses)
                 )
+                returned_ids = {str(progress.task_id).strip() for progress in progresses}
+                all_done = (
+                    not incomplete_ids
+                    and bool(completed_ids or claimed_ids)
+                    and set(task_ids) <= returned_ids
+                )
                 with self._reward_claim_lock:
                     self._sync_auto_claim_context_locked(auto_claim_context)
+                    self._all_tasks_done = all_done
+                    if not all_done:
+                        self._all_tasks_notified = False
                     self._auto_claim_handled_ids.difference_update(incomplete_ids)
                     self._auto_claim_pending_ids.difference_update(
                         claimed_ids | incomplete_ids
@@ -259,9 +298,13 @@ class TaskController:
                             self._auto_claim_pending_ids,
                         )
                         self._auto_claim_pending_ids.update(auto_claim_task_ids)
+                refresh_succeeded = True
             except Exception as exc:
                 logging.getLogger(__name__).warning("刷新任务失败: %s", exc)
                 result_text = f"刷新任务失败: {exc}"
+                # 失败时清掉完成态，避免后续领奖线程基于旧判定触发关机。
+                with self._reward_claim_lock:
+                    self._all_tasks_done = False
             finally:
                 rerun = False
                 with self._task_refresh_lock:
@@ -281,6 +324,8 @@ class TaskController:
                         trigger_task_ids=frozenset(auto_claim_task_ids),
                         expected_context=auto_claim_context,
                     )
+            if refresh_succeeded:
+                self._maybe_notify_all_tasks_complete()
 
         threading.Thread(target=_do, daemon=True, name="gui-task-refresh").start()
 
@@ -368,5 +413,6 @@ class TaskController:
                 if result_text:
                     logging.getLogger(__name__).info("领取奖励结果:\n%s", result_text)
                 self._post_ui_task(self._set_task_progress_text, result_text)
+                self._maybe_notify_all_tasks_complete()
 
         threading.Thread(target=_do, daemon=True, name="gui-reward-claim").start()
